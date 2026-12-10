@@ -166,7 +166,7 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     m[0]  |= (1u << 18);                 /* Re-arm SPI_CMD.usr (BIT18) */
 }
 
-static void IRAM_SHIM shim_rx_task(void *evt)
+static void DEAD_ISR_SHIM shim_rx_task(void *evt)
 {
     (void)evt;
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
@@ -246,7 +246,7 @@ void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id)
     s->evt_desc.next = (shim_lldesc_t *)0;
     s->evt_buf[0] = ((evt_id & 0xffu) << 8) | (total << 16);
     s->evt_buf[1] = (total << 12) | 0x010u;
-    s->evt_buf[2] = s->evt_seq++;
+    s->evt_buf[2] = 0u;
     return &s->evt_desc;
 }
 
@@ -285,6 +285,14 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
         last = d;
     }
     if (total) {
+        uint32_t *hdr = &s->tx_buf[woff];
+        if ((hdr[1] >> 12) == 0u) {
+            hdr[1] |= (total << 12);
+        }
+        if ((hdr[1] & 0xfffu) == 0u) {
+            hdr[1] |= 0x004u;
+        }
+        hdr[2] = s->evt_seq++;
         s->tx_len[woff >> 8] = total;
         s->tx_tail_w = woff ^ SHIM_MAX_WORDS;
         if (++s->tx_cnt == 1u) {
