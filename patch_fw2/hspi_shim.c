@@ -57,6 +57,9 @@ static inline void irq_restore(uint32_t ps)
 
 #define SHIM_MAX_PKT            1520u
 #define SHIM_MAX_WORDS          (SHIM_MAX_PKT / 4u)
+#define SHIM_TX_POOL_ADDR       0x3ffe9000u
+#define SHIM_TX_POOL_SLOTS      8u
+#define SHIM_TX_SLOT_STRIDE     2048u /* 16 B lldesc + 2032 B payload (power-of-2, no mul) */
 #define WDEV_RX_DESC_START      0x3fff25bcu
 #define WDEV_RX_DESC_SPAN       (0x3fff3110u - WDEV_RX_DESC_START)
 
@@ -140,8 +143,9 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
             off = 0u;
         } else if (off >= tgt) {
             off = 0u;
-            s->rx_desc.word0 = SHIM_MAX_PKT | (tgt << 12) | (1u << 30);
+            s->rx_desc.word0 = SHIM_MAX_PKT | (tgt << 12) | (3u << 30);
             s->rx_desc.buf = (uint8_t *)s->rx_buf;
+            s->rx_desc.next = (shim_lldesc_t *)0;
             s->rx_free = 0u;
             rom_ets_post(28u, 0u, 0u);
         }
@@ -162,14 +166,23 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     m[0]  |= (1u << 18);                 /* Re-arm SPI_CMD.usr (BIT18) */
 }
 
-static void DEAD_ISR_SHIM shim_rx_task(void *evt)
+static void IRAM_SHIM shim_rx_task(void *evt)
 {
     (void)evt;
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
     if ((s->rx_buf[0] & 0x0fu) == 0u) {
         fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
     } else {
-        fw2_sip_tx_cb(&s->rx_desc, &s->rx_desc);
+        uint32_t slot = s->rx_seq++ & (SHIM_TX_POOL_SLOTS - 1u);
+        uint32_t base = SHIM_TX_POOL_ADDR + (slot << 11);
+        shim_lldesc_t *td = (shim_lldesc_t *)base;
+        uint8_t *tbuf = (uint8_t *)(base + 16u);
+        uint32_t tgt = (s->rx_desc.word0 >> 12) & 0xfffu;
+        rom_memcpy(tbuf, s->rx_buf, tgt);
+        td->word0 = 1552u | (tgt << 12) | (3u << 30); /* owner=BIT31 | eof=BIT30 */
+        td->buf = tbuf;
+        td->next = (shim_lldesc_t *)0;
+        fw2_sip_tx_cb(td, td);
     }
     uint32_t ps = irq_save();
     s->rx_free = 1u;
@@ -247,7 +260,7 @@ void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id)
 }
 
 /* Hook 2: Replaces stock slc_isr (0x401005e4) */
-void IRAM_SHIM shim_slc_isr(void *arg)
+void DEAD_ISR_SHIM shim_slc_isr(void *arg)
 {
     (void)arg;
 }
@@ -301,10 +314,11 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
 }
 
 /* Hook 4b: Reclaims HSPI RX slot when WDEV finishes TX (0x400052c0 via 0x40100984) */
-void IRAM_SHIM shim_sip_reclaim(void *head_ptr, void *tail_ptr, int count)
+void DEAD_ISR_SHIM shim_sip_reclaim(void *head_ptr, void *tail_ptr, int count)
 {
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
-    if (head_ptr == (void *)&s->rx_desc) {
+    if ((uint32_t)head_ptr - SHIM_TX_POOL_ADDR < SHIM_TX_POOL_SLOTS * SHIM_TX_SLOT_STRIDE ||
+        head_ptr == (void *)&s->rx_desc) {
         return;
     } else {
         rom_sip_reclaim_tx(head_ptr, tail_ptr, count);
