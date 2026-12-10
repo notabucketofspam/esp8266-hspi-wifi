@@ -49,7 +49,7 @@ static inline void irq_restore(uint32_t ps)
 #define HSPI_SLV_RD_BUF_DONE    (1u << 0)
 #define HSPI_SLV_WR_BUF_DONE    (1u << 1)
 #define HSPI_SLV_RAW_MASK       0x1fu
-#define HSPI_SLV_CFG_VAL        ((1u << 30) | (1u << 29) | (1u << 28) | (3u << 5))
+#define HSPI_SLV_CFG_VAL        ((1u << 30) | (1u << 29) | (1u << 28) | (0xfu << 5))
 #define OOB_GPIO_BIT            (1u << 4)
 #define HSPI_MAGIC_READY        0xA5u
 
@@ -109,14 +109,19 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
 {
     (void)arg;
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
-    uint32_t st = m[12] & HSPI_SLV_RAW_MASK;
-    if (!st) {
-        m[0x4c] &= ~0x3ffu; /* Clear any spurious SPI0 (0x60000230) IRQ */
-        return;
+    uint32_t dport = *(volatile uint32_t *)LOAD_PTR(0x3ff00020u);
+
+    if (dport & (1u << 4)) {
+        m[0x4c] &= ~0x3ffu; /* Clear SPI0 (0x60000230) IRQ */
     }
 
-    /* Clear hardware interrupt status bits once before servicing */
-    m[12] = HSPI_SLV_CFG_VAL;
+    uint32_t st = m[12];
+    if (!(st & HSPI_SLV_RAW_MASK)) {
+        return;
+    }
+    m[12] = st & ~(0x1fu << 5);          /* Disable SPI1 slave IRQ enables [9:5] */
+    m[12] |= (1u << 31);                 /* Pulse SPI_SYNC_RESET (BIT31) */
+    m[12] &= ~0x1fu;                     /* Clear raw status bits [4:0] */
     __asm__ volatile("memw");
 
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
@@ -157,6 +162,7 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     }
 
     shim_sync_hw(s);
+    m[12] |= (0xfu << 5);                /* Re-enable bits 8:5 (RD/WR BUF/STA DONE_EN) */
 }
 
 /* Hook 1: Replaces stock slc_init (0x4010051c) */
