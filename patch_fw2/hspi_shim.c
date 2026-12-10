@@ -163,6 +163,7 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
 
     shim_sync_hw(s);
     m[12] |= (0xfu << 5);                /* Re-enable bits 8:5 (RD/WR BUF/STA DONE_EN) */
+    m[0]  |= (1u << 18);                 /* Re-arm SPI_CMD.usr (BIT18) */
 }
 
 /* Hook 1: Replaces stock slc_init (0x4010051c) */
@@ -197,10 +198,10 @@ void DEAD_ISR_SHIM shim_slc_init(void)
     m[11] = (u << 1);                  /* SPI_PIN: slave_mode (BIT19) */
     m[13] = (31u << 27) | (511u << 16) | (7u << 10) | (7u << 4);
     m[14] = 0u;                        /* SPI_SLAVE2: no dummy cycles */
-    m[12] = cfg;                       /* Enter slave mode BEFORE SPI_CMD.usr (cmd_define=0) */
-    m[0]  = u;                         /* SPI_CMD: usr (BIT18) */
+    m[12] = cfg;                       /* Enter slave mode (cmd_define=0) */
     m[12] = cfg | (u << 13);           /* SLV_SYNC_RESET (BIT31) */
     m[12] = cfg;
+    m[0]  = u;                         /* SPI_CMD: usr (BIT18) AFTER SLV_SYNC_RESET */
 
     shim_sync_hw(s);
     m[0x80 + 4] = OOB_GPIO_BIT;
