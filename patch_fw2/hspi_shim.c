@@ -15,7 +15,7 @@
 #define NOINLINE  __attribute__((noinline))
 
 extern void fw2_sip_rx_ctrl_dispatch(void *desc);
-extern void fw2_sip_tx_cb(void *desc, int seq);
+extern void fw2_sip_tx_cb(void *head, void *tail);
 extern uint32_t __shim_bss_start[];
 extern uint32_t __shim_bss_end[];
 
@@ -55,7 +55,7 @@ static inline void irq_restore(uint32_t ps)
 #define OOB_GPIO_BIT            (1u << 4)
 #define HSPI_MAGIC_READY        0xA5u
 
-#define SHIM_MAX_PKT            1600u
+#define SHIM_MAX_PKT            1520u
 #define SHIM_MAX_WORDS          (SHIM_MAX_PKT / 4u)
 #define WDEV_RX_DESC_START      0x3fff25bcu
 #define WDEV_RX_DESC_SPAN       (0x3fff3110u - WDEV_RX_DESC_START)
@@ -69,22 +69,19 @@ typedef struct lldesc_s {
 typedef struct {
     shim_lldesc_t rx_desc;
     shim_lldesc_t evt_desc;
-    uint32_t      tx_len[2];
+    uint32_t      tx_len;
     uint32_t      rx_off;
     uint32_t      rx_target;
     uint32_t      tx_chunk_off;
-    uint32_t      tx_head_w;   /* 0 or SHIM_MAX_WORDS (400) */
-    uint32_t      tx_tail_w;   /* 0 or SHIM_MAX_WORDS (400) */
     uint32_t      tx_cnt;
     uint32_t      rx_free;     /* 1 = ready for host write, 0 = busy */
     uint32_t      rx_seq;
     uint32_t      rx_ack;      /* 4-bit rolling per-chunk WR_BUF ACK */
     uint32_t      evt_seq;
-    uint32_t      hb_cnt;
     uint32_t      hb_timer[6];
-    uint32_t      evt_buf[32]; /* 128 B event staging buffer */
-    uint32_t      rx_buf[SHIM_MAX_WORDS];      /* +0x0030: reachable in 1 imm instr */
-    uint32_t      tx_buf[2 * SHIM_MAX_WORDS];
+    uint32_t      evt_buf[16]; /* 64 B event staging buffer */
+    uint32_t      rx_buf[SHIM_MAX_WORDS];
+    uint32_t      tx_buf[SHIM_MAX_WORDS];
 } shim_state_t;
 
 static shim_state_t g_shim;
@@ -99,11 +96,11 @@ static IRAM_SHIM NOINLINE void copy16_words(volatile uint32_t *dst, const volati
 static IRAM_SHIM NOINLINE void shim_sync_hw(shim_state_t *s)
 {
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
-    uint32_t tx_rem = s->tx_cnt ? (s->tx_len[s->tx_head_w >> 8] - s->tx_chunk_off) : 0u;
+    uint32_t tx_rem = s->tx_cnt ? (s->tx_len - s->tx_chunk_off) : 0u;
 
     m[4] = (HSPI_MAGIC_READY << 24) | ((s->rx_ack & 0xfu) << 20) | (s->rx_free << 16) | tx_rem;
     if (tx_rem && s->rx_off == 0u) {
-        copy16_words(m + 16, &s->tx_buf[s->tx_head_w + (s->tx_chunk_off >> 2)]);
+        copy16_words(m + 16, &s->tx_buf[s->tx_chunk_off >> 2]);
     }
     (m + 0x80)[tx_rem ? 2 : 1] = OOB_GPIO_BIT;
 }
@@ -153,9 +150,8 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
 
     if ((st & HSPI_SLV_RD_BUF_DONE) && s->tx_cnt) {
         uint32_t off = s->tx_chunk_off + 64u;
-        if (off >= s->tx_len[s->tx_head_w >> 8]) {
-            s->tx_head_w ^= SHIM_MAX_WORDS;
-            s->tx_cnt--;
+        if (off >= s->tx_len) {
+            s->tx_cnt = 0u;
             off = 0u;
         }
         s->tx_chunk_off = off;
@@ -173,7 +169,7 @@ static void DEAD_ISR_SHIM shim_rx_task(void *evt)
     if ((s->rx_buf[0] & 0x0fu) == 0u) {
         fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
     } else {
-        fw2_sip_tx_cb(&s->rx_desc, (int)(s->rx_seq++));
+        fw2_sip_tx_cb(&s->rx_desc, &s->rx_desc);
     }
     uint32_t ps = irq_save();
     s->rx_free = 1u;
@@ -265,9 +261,8 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
     shim_lldesc_t *d = head;
     shim_lldesc_t *last = head;
-    uint32_t woff = s->tx_tail_w;
-    uint8_t *dst = (uint8_t *)&s->tx_buf[woff];
-    uint32_t rem = (s->tx_cnt < 2u) ? SHIM_MAX_PKT : 0u;
+    uint8_t *dst = (uint8_t *)s->tx_buf;
+    uint32_t rem = (s->tx_cnt == 0u) ? SHIM_MAX_PKT : 0u;
     uint32_t total = 0u;
 
     for (; d; d = d->next) {
@@ -285,7 +280,7 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
         last = d;
     }
     if (total) {
-        uint32_t *hdr = &s->tx_buf[woff];
+        uint32_t *hdr = s->tx_buf;
         if ((hdr[1] >> 12) == 0u) {
             hdr[1] |= (total << 12);
         }
@@ -293,11 +288,9 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
             hdr[1] |= 0x004u;
         }
         hdr[2] = s->evt_seq++;
-        s->tx_len[woff >> 8] = total;
-        s->tx_tail_w = woff ^ SHIM_MAX_WORDS;
-        if (++s->tx_cnt == 1u) {
-            shim_sync_hw(s);
-        }
+        s->tx_len = total;
+        s->tx_cnt = 1u;
+        shim_sync_hw(s);
     }
 
     if ((uint32_t)head - WDEV_RX_DESC_START < WDEV_RX_DESC_SPAN) {

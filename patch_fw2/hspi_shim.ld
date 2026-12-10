@@ -18,7 +18,7 @@ MEMORY
   dead_isr_seg (RX) : org = 0x401005f0, len = 0x020c
   iram0_seg    (RX) : org = 0x4010fcc8, len = 0x0324
   irom0_seg    (RX) : org = 0x40210000, len = 0x70000
-  dram_shim    (RW) : org = 0x3fffb348, len = 0x13b8
+  dram_shim    (RW) : org = 0x3fffb348, len = 0x0cb8
 }
 
 SECTIONS

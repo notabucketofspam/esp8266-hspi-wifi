@@ -37,7 +37,7 @@ STOCK_IRAM_END = 0x4010FCC8
 IRAM_LIMIT = 0x40110000
 STOCK_BSS_START = 0x3FFE8898
 STOCK_BSS_END = 0x3FFFB348
-DRAM_SHIM_LIMIT = 0x3FFFC700
+DRAM_SHIM_LIMIT = 0x3FFFF000
 
 # Xtensa encodings: l32r a9, imm16; jx a9
 def encode_l32r_a9_jx_a9(pc: int, lit_addr: int) -> bytes:
