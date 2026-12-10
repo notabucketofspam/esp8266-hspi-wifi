@@ -47,7 +47,7 @@ static inline void irq_restore(uint32_t ps)
 #define HSPI_SLV_RD_BUF_DONE    (1u << 0)
 #define HSPI_SLV_WR_BUF_DONE    (1u << 1)
 #define HSPI_SLV_RAW_MASK       0x1fu
-#define HSPI_SLV_CFG_VAL        ((1u << 30) | (1u << 29) | (1u << 28) | (1u << 27) | (3u << 5))
+#define HSPI_SLV_CFG_VAL        ((1u << 30) | (1u << 29) | (1u << 28) | (3u << 5))
 #define OOB_GPIO_BIT            (1u << 4)
 #define HSPI_MAGIC_READY        0xA5u
 
@@ -104,6 +104,7 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     (void)arg;
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
     uint32_t st = m[12] & HSPI_SLV_RAW_MASK;
+    m[4] = 0xa5090000u | ((st & 0x1fu) << 17);
     if (!st) {
         return;
     }
@@ -111,10 +112,12 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     /* Clear hardware interrupt status bits once before servicing */
     m[12] = HSPI_SLV_CFG_VAL;
     __asm__ volatile("memw");
+    *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'H';
 
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
 
     if ((st & HSPI_SLV_WR_BUF_DONE) && s->rx_free) {
+        *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'W';
         uint32_t off = s->rx_off;
         copy16_words(&s->rx_buf[off >> 2], m + 16);
         if (off == 0u) {
@@ -129,6 +132,7 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
             s->rx_desc.word0 = SHIM_MAX_PKT | (tgt << 12) | (1u << 30);
             s->rx_desc.buf = (uint8_t *)s->rx_buf;
             if ((s->rx_buf[0] & 0x0fu) == 0u) {
+                *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'C';
                 fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
             } else {
                 s->rx_free = 0u;
@@ -139,6 +143,7 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     }
 
     if ((st & HSPI_SLV_RD_BUF_DONE) && s->tx_cnt) {
+        *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'R';
         uint32_t off = s->tx_chunk_off + 64u;
         if (off >= s->tx_len[s->tx_head_w >> 8]) {
             s->tx_head_w ^= SHIM_MAX_WORDS;
@@ -177,20 +182,21 @@ void DEAD_ISR_SHIM shim_slc_init(void)
     m[2]  = (1u << 13);                /* SPI_CTRL: fastrd_mode = 1, bit orders = 0 */
     m[5]  = (u << 6);                  /* SPI_CTRL2: mosi_delay_num = 2 (1u << 24) */
     m[6]  = 0u;                        /* SPI_CLOCK (+0x18): 0 in slave mode */
-    m[7]  = (u << 12);                 /* SPI_USER (+0x1c): usr_addr = 1 (1u << 30, no usr_command) */
+    m[7]  = (3u << 30);                /* SPI_USER (+0x1c): usr_command=1, usr_addr=1, ck_i_edge=0 */
     m[8]  = (7u << 26) | (31u << 17) | (31u << 8); /* SPI_USER1: 8b addr, 32b mosi/miso */
     m[9]  = (7u << 28);                /* SPI_USER2: usr_command_bitlen = 7 (8b cmd) */
     m[11] = (u << 1);                  /* SPI_PIN: slave_mode (BIT19) */
     m[13] = (31u << 27) | (511u << 16) | (7u << 10) | (7u << 4);
     m[14] = 0u;                        /* SPI_SLAVE2: no dummy cycles */
-    m[15] = (0x04u << 24) | (0x01u << 16) | (0x02u << 8) | 0x03u;
-    m[12] = cfg;                       /* Enter slave mode BEFORE SPI_CMD.usr */
+    m[12] = cfg;                       /* Enter slave mode BEFORE SPI_CMD.usr (cmd_define=0) */
     m[0]  = u;                         /* SPI_CMD: usr (BIT18) */
     m[12] = cfg | (u << 13);           /* SLV_SYNC_RESET (BIT31) */
     m[12] = cfg;
 
     shim_sync_hw(s);
+    m[16] = 0x11223344u;
     m[0x80 + 4] = OOB_GPIO_BIT;
+    *(volatile uint32_t *)LOAD_PTR(0x60000000u) = '!';
 
     rom_isr_attach(ETS_SPI_INUM, shim_hspi_isr, (void *)0);
     rom_isr_unmask(1u << ETS_SPI_INUM);
@@ -231,11 +237,15 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
         last = d;
     }
     if (total) {
+        *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'S';
         s->tx_len[woff >> 8] = total;
         s->tx_tail_w = woff ^ SHIM_MAX_WORDS;
         if (++s->tx_cnt == 1u) {
             shim_sync_hw(s);
         }
+    } else {
+        volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
+        m[4] = 0xa5050000u;
     }
 
     if ((uint32_t)head - WDEV_RX_DESC_START < WDEV_RX_DESC_SPAN) {
