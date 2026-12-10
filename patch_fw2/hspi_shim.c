@@ -172,13 +172,13 @@ static void DEAD_ISR_SHIM shim_rx_task(void *evt)
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
     if ((s->rx_buf[0] & 0x0fu) == 0u) {
         fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
-        uint32_t ps = irq_save();
-        s->rx_free = 1u;
-        shim_sync_hw(s);
-        irq_restore(ps);
     } else {
         fw2_sip_tx_cb(&s->rx_desc, (int)(s->rx_seq++));
     }
+    uint32_t ps = irq_save();
+    s->rx_free = 1u;
+    shim_sync_hw(s);
+    irq_restore(ps);
 }
 
 /* Hook 1: Replaces stock slc_init (0x4010051c) */
@@ -312,10 +312,7 @@ void IRAM_SHIM shim_sip_reclaim(void *head_ptr, void *tail_ptr, int count)
 {
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
     if (head_ptr == (void *)&s->rx_desc) {
-        uint32_t ps = irq_save();
-        s->rx_free = 1u;
-        shim_sync_hw(s);
-        irq_restore(ps);
+        return;
     } else {
         rom_sip_reclaim_tx(head_ptr, tail_ptr, count);
     }
