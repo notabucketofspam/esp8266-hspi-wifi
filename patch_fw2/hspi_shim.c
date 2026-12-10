@@ -181,18 +181,6 @@ static void IRAM_SHIM shim_rx_task(void *evt)
     }
 }
 
-static void DEAD_ISR_SHIM shim_tick_isr(void *arg)
-{
-    (void)arg;
-    volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
-    shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
-    uint32_t cc;
-    __asm__ volatile("rsr %0, ccount" : "=a"(cc));
-    cc += 4000000u;
-    __asm__ volatile("wsr %0, ccompare0; esync" :: "a"(cc));
-    m[24] = ++s->hb_cnt;
-}
-
 /* Hook 1: Replaces stock slc_init (0x4010051c) */
 void DEAD_ISR_SHIM shim_slc_init(void)
 {
@@ -237,12 +225,8 @@ void DEAD_ISR_SHIM shim_slc_init(void)
     *(volatile uint32_t *)LOAD_PTR(0x3fffc010u) = 0x4000048cu; /* _xtos_exc_handler_table[4] = _xtos_l1int_handler */
     rom_ets_task(shim_rx_task, 28u, s->hb_timer, 3u);
     rom_isr_attach(ETS_SPI_INUM, shim_hspi_isr, (void *)0);
-    rom_isr_attach(6, shim_tick_isr, (void *)0);
-    uint32_t cc, ie;
-    __asm__ volatile("rsr %0, ccount" : "=a"(cc));
-    cc += 4000000u;
-    __asm__ volatile("wsr %0, ccompare0; esync" :: "a"(cc));
-    uint32_t mask = (1u << ETS_SPI_INUM) | (1u << 6);
+    uint32_t ie;
+    uint32_t mask = (1u << ETS_SPI_INUM);
     rom_isr_unmask(mask);
     __asm__ volatile("rsr %0, intenable" : "=a"(ie));
     if ((ie & mask) != mask) {
@@ -261,7 +245,7 @@ void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id)
     s->evt_desc.buf = (uint8_t *)s->evt_buf;
     s->evt_desc.next = (shim_lldesc_t *)0;
     s->evt_buf[0] = ((evt_id & 0xffu) << 8) | (total << 16);
-    s->evt_buf[1] = (total << 12) | 0x810u;
+    s->evt_buf[1] = (total << 12) | 0x010u;
     s->evt_buf[2] = s->evt_seq++;
     return &s->evt_desc;
 }
