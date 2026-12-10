@@ -61,7 +61,7 @@ static inline void irq_restore(uint32_t ps)
 #define SHIM_TX_POOL_SLOTS      4u
 #define SHIM_TX_SLOT_STRIDE     2048u /* 0x3ffe9000..0x3ffeb000 (4 x 2048 B) */
 #define SHIM_T2H_RING_ADDR      0x3ffeb000u
-#define SHIM_T2H_SLOTS          1u    /* Test 1-slot vs 4-slot transition */
+#define SHIM_T2H_SLOTS          4u    /* 0x3ffeb000..0x3ffed000 (4 x 2048 B, proven-safe region) */
 #define WDEV_RX_DESC_START      0x3fff25bcu
 #define WDEV_RX_DESC_SPAN       (0x3fff3110u - WDEV_RX_DESC_START)
 
@@ -90,6 +90,7 @@ typedef struct {
     uint32_t      rx_seq;
     uint32_t      rx_ack;      /* 4-bit rolling per-chunk WR_BUF ACK */
     uint32_t      evt_seq;
+    uint32_t      pending_credits;
     uint32_t      hb_timer[6];
     uint32_t      evt_buf[16]; /* 64 B event staging buffer */
     uint32_t      rx_buf[SHIM_MAX_WORDS];
@@ -107,12 +108,12 @@ static DEAD_ISR_SHIM NOINLINE void copy16_words(volatile uint32_t *dst, const vo
 static IRAM_SHIM NOINLINE void shim_sync_hw(shim_state_t *s)
 {
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
-    uint32_t *slot = t2h_slot_ptr(s->tx_head);
-    uint32_t tx_rem = s->tx_cnt ? ((slot[0] >> 16) - s->tx_chunk_off) : 0u;
+    uint32_t tx_rem = 0u;
 
-    if (tx_rem && s->rx_off == 0u) {
+    if (s->tx_cnt && s->rx_off == 0u) {
+        uint32_t *slot = t2h_slot_ptr(s->tx_head);
+        tx_rem = (slot[0] >> 16) - s->tx_chunk_off;
         copy16_words(m + 16, &slot[s->tx_chunk_off >> 2]);
-        __asm__ volatile("memw");
     }
     m[4] = (HSPI_MAGIC_READY << 24) | ((s->rx_ack & 0xfu) << 20) | (s->rx_free << 16) | tx_rem;
     (m + 0x80)[tx_rem ? 2 : 1] = OOB_GPIO_BIT;
@@ -123,11 +124,6 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
 {
     (void)arg;
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
-    uint32_t dport = *(volatile uint32_t *)LOAD_PTR(0x3ff00020u);
-
-    if (dport & (1u << 4)) {
-        m[0x4c] &= ~0x3ffu; /* Clear SPI0 (0x60000230) IRQ */
-    }
 
     uint32_t st = m[12];
     if (!(st & HSPI_SLV_RAW_MASK)) {
@@ -182,7 +178,11 @@ static void IRAM_SHIM shim_rx_task(void *evt)
     (void)evt;
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
     if ((s->rx_buf[0] & 0x0fu) == 0u) {
-        fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
+        if (*(const uint8_t *)&s->rx_buf[1] == 0x1bu) {
+            s->pending_credits = 0x810u;
+        } else {
+            fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
+        }
     } else {
         uint32_t slot = s->rx_seq++ & (SHIM_TX_POOL_SLOTS - 1u);
         uint32_t base = SHIM_TX_POOL_ADDR + (slot << 11);
@@ -196,6 +196,7 @@ static void IRAM_SHIM shim_rx_task(void *evt)
         fw2_sip_tx_cb(td, td);
     }
     uint32_t ps = irq_save();
+    s->pending_credits += (s->rx_target >> 8) + 1u;
     s->rx_free = 1u;
     shim_sync_hw(s);
     irq_restore(ps);
@@ -207,6 +208,7 @@ void DEAD_ISR_SHIM shim_slc_init(void)
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
     rom_bzero(s, sizeof(*s));
     s->rx_free = 1u;
+    s->pending_credits = 0x10u;
 
     /* Populate DAT_3ffe88a0 (slc_info) and DAT_3ffe8898 (tx_hdr_len/flag) as stock 0x4010051c does */
     volatile uint32_t *slc_ptrs = (volatile uint32_t *)LOAD_PTR(0x3ffe8898u);
@@ -293,7 +295,7 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
     for (; d; d = d->next) {
         uint32_t dlen = (d->word0 >> 12) & 0xfffu;
         const uint8_t *src = d->buf;
-        if (dlen == 0u && d == head && src) {
+        if (!dlen && src) {
             dlen = ((const uint16_t *)src)[1];
         }
         if (dlen <= rem && src) {
@@ -305,12 +307,8 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
         last = d;
     }
     if (total) {
-        if ((slot_buf[1] >> 12) == 0u) {
-            slot_buf[1] |= (total << 12);
-        }
-        if ((slot_buf[1] & 0xfffu) == 0u) {
-            slot_buf[1] |= 0x004u;
-        }
+        slot_buf[1] = (total << 12) | s->pending_credits;
+        s->pending_credits = 0u;
         slot_buf[2] = s->evt_seq++;
         s->tx_tail++;
         s->tx_cnt++;
