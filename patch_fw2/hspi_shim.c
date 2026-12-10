@@ -30,7 +30,8 @@ extern uint32_t __shim_bss_end[];
 #define rom_bzero(d, n)             ((void (*)(void *, uint32_t))LOAD_PTR(0x40002ae8u))((d), (n))
 #define rom_sip_reclaim_tx(d, s, l) ((void (*)(void *, void *, int))LOAD_PTR(0x400052c0u))((d), (s), (l))
 #define rom_sip_get_ptr()           ((uint32_t (*)(void))LOAD_PTR(0x400058a8u))()
-#define rom_set_idle_cb(fn, a)      ((void (*)(void (*)(void *), void *))LOAD_PTR(0x40000dc0u))((fn), (a))
+#define rom_ets_task(fn, p, q, l)   ((void (*)(void (*)(void *), uint8_t, void *, uint8_t))LOAD_PTR(0x40000dd0u))((fn), (p), (q), (l))
+#define rom_ets_post(p, sig, par)   ((int (*)(uint8_t, uint32_t, uint32_t))LOAD_PTR(0x40000e24u))((p), (sig), (par))
 
 static inline uint32_t irq_save(void)
 {
@@ -49,8 +50,8 @@ static inline void irq_restore(uint32_t ps)
 
 #define HSPI_SLV_RD_BUF_DONE    (1u << 0)
 #define HSPI_SLV_WR_BUF_DONE    (1u << 1)
-#define HSPI_SLV_RAW_MASK       0x1fu
-#define HSPI_SLV_CFG_VAL        ((1u << 30) | (1u << 29) | (1u << 28) | (0x1fu << 5))
+#define HSPI_SLV_RAW_MASK       0x03u
+#define HSPI_SLV_CFG_VAL        ((1u << 30) | (1u << 29) | (1u << 28) | (0x03u << 5))
 #define OOB_GPIO_BIT            (1u << 4)
 #define HSPI_MAGIC_READY        0xA5u
 
@@ -144,12 +145,8 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
             off = 0u;
             s->rx_desc.word0 = SHIM_MAX_PKT | (tgt << 12) | (1u << 30);
             s->rx_desc.buf = (uint8_t *)s->rx_buf;
-            if ((s->rx_buf[0] & 0x0fu) == 0u) {
-                fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
-            } else {
-                s->rx_free = 0u;
-                fw2_sip_tx_cb(&s->rx_desc, (int)(s->rx_seq++));
-            }
+            s->rx_free = 0u;
+            rom_ets_post(28u, 0u, 0u);
         }
         s->rx_off = off;
     }
@@ -165,8 +162,23 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     }
 
     shim_sync_hw(s);
-    m[12] |= (0x1fu << 5);               /* Re-enable bits 9:5 (0x3e0) */
+    m[12] |= (0x03u << 5);               /* Re-enable RD_BUF/WR_BUF IRQ enables [6:5] */
     m[0]  |= (1u << 18);                 /* Re-arm SPI_CMD.usr (BIT18) */
+}
+
+static void IRAM_SHIM shim_rx_task(void *evt)
+{
+    (void)evt;
+    shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
+    if ((s->rx_buf[0] & 0x0fu) == 0u) {
+        fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
+        uint32_t ps = irq_save();
+        s->rx_free = 1u;
+        shim_sync_hw(s);
+        irq_restore(ps);
+    } else {
+        fw2_sip_tx_cb(&s->rx_desc, (int)(s->rx_seq++));
+    }
 }
 
 static void DEAD_ISR_SHIM shim_tick_isr(void *arg)
@@ -174,31 +186,11 @@ static void DEAD_ISR_SHIM shim_tick_isr(void *arg)
     (void)arg;
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
-    uint32_t cc, ir, ie;
+    uint32_t cc;
     __asm__ volatile("rsr %0, ccount" : "=a"(cc));
     cc += 4000000u;
     __asm__ volatile("wsr %0, ccompare0; esync" :: "a"(cc));
-    __asm__ volatile("rsr %0, interrupt" : "=a"(ir));
-    __asm__ volatile("rsr %0, intenable" : "=a"(ie));
     m[24] = ++s->hb_cnt;
-    m[25] = m[12];
-    m[26] = *(volatile uint32_t *)LOAD_PTR(0x3ff00020u);
-    m[27] = ir;
-    m[28] = ie;
-    m[29] = m[13];
-}
-
-static void IRAM_SHIM NOINLINE shim_irq_selftest(void)
-{
-    volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
-    uint32_t start, ir;
-    m[24] = 0xdead0001u;
-    __asm__ volatile("rsr %0, ccount" : "=a"(start));
-    start += 2000u;
-    __asm__ volatile("wsr %0, ccompare0; esync" :: "a"(start));
-    for (uint32_t i = 0; i < 5000u; i++) { __asm__ volatile(""); }
-    __asm__ volatile("rsr %0, interrupt" : "=a"(ir));
-    m[25] = ir;
 }
 
 /* Hook 1: Replaces stock slc_init (0x4010051c) */
@@ -242,6 +234,8 @@ void DEAD_ISR_SHIM shim_slc_init(void)
     m[0x80 + 4] = OOB_GPIO_BIT;
 
     m[0x4c] &= ~0x3ffu; /* Disable/clear SPI0 (0x60000230) IRQ before unmasking shared ETS_SPI_INUM=2 */
+    *(volatile uint32_t *)LOAD_PTR(0x3fffc010u) = 0x4000048cu; /* _xtos_exc_handler_table[4] = _xtos_l1int_handler */
+    rom_ets_task(shim_rx_task, 28u, s->hb_timer, 3u);
     rom_isr_attach(ETS_SPI_INUM, shim_hspi_isr, (void *)0);
     rom_isr_attach(6, shim_tick_isr, (void *)0);
     uint32_t cc, ie;
@@ -267,7 +261,7 @@ void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id)
     s->evt_desc.buf = (uint8_t *)s->evt_buf;
     s->evt_desc.next = (shim_lldesc_t *)0;
     s->evt_buf[0] = ((evt_id & 0xffu) << 8) | (total << 16);
-    s->evt_buf[1] = 0u;
+    s->evt_buf[1] = (total << 12);
     s->evt_buf[2] = s->evt_seq++;
     return &s->evt_desc;
 }
@@ -319,9 +313,6 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
         (*(void (**)(void *, void *))(slc_info + 0x48u))(head, last);
     }
     irq_restore(ps);
-    if (total == 12u) {
-        shim_irq_selftest();
-    }
 }
 
 /* Hook 4b: Reclaims HSPI RX slot when WDEV finishes TX (0x400052c0 via 0x40100984) */
