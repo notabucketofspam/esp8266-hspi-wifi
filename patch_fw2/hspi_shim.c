@@ -99,13 +99,13 @@ static IRAM_SHIM NOINLINE void copy16_words(volatile uint32_t *dst, const volati
 static IRAM_SHIM NOINLINE void shim_sync_hw(shim_state_t *s)
 {
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
-    uint32_t tx_len = s->tx_cnt ? s->tx_len[s->tx_head_w >> 8] : 0u;
+    uint32_t tx_rem = s->tx_cnt ? (s->tx_len[s->tx_head_w >> 8] - s->tx_chunk_off) : 0u;
 
-    m[4] = (HSPI_MAGIC_READY << 24) | ((s->rx_ack & 0xfu) << 20) | (s->rx_free << 16) | tx_len;
-    if (tx_len) {
+    m[4] = (HSPI_MAGIC_READY << 24) | ((s->rx_ack & 0xfu) << 20) | (s->rx_free << 16) | tx_rem;
+    if (tx_rem && s->rx_off == 0u) {
         copy16_words(m + 16, &s->tx_buf[s->tx_head_w + (s->tx_chunk_off >> 2)]);
     }
-    (m + 0x80)[tx_len ? 2 : 1] = OOB_GPIO_BIT;
+    (m + 0x80)[tx_rem ? 2 : 1] = OOB_GPIO_BIT;
 }
 
 /* HSPI Slave ISR (ETS_SPI_INUM = 2) */
