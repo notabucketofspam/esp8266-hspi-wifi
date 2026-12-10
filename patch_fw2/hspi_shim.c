@@ -261,7 +261,7 @@ void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id)
     s->evt_desc.buf = (uint8_t *)s->evt_buf;
     s->evt_desc.next = (shim_lldesc_t *)0;
     s->evt_buf[0] = ((evt_id & 0xffu) << 8) | (total << 16);
-    s->evt_buf[1] = (total << 12);
+    s->evt_buf[1] = (total << 12) | 0x810u;
     s->evt_buf[2] = s->evt_seq++;
     return &s->evt_desc;
 }
