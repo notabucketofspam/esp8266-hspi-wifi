@@ -269,6 +269,7 @@ def main():
         "shim_hspi_isr",
         "shim_sip_send",
         "shim_sip_reclaim",
+        "shim_sip_alloc_evt",
     ):
         if req not in syms:
             raise KeyError(f"Required symbol '{req}' missing from {args.shim_elf}")
@@ -279,6 +280,7 @@ def main():
     addr_hspi_isr = syms["shim_hspi_isr"]
     addr_sip_send = syms["shim_sip_send"]
     addr_sip_reclaim = syms["shim_sip_reclaim"]
+    addr_sip_alloc_evt = syms["shim_sip_alloc_evt"]
     print(f"Resolved shim symbols: shim_slc_init=0x{addr_slc_init:08x}, "
           f"shim_slc_isr=0x{addr_slc_isr:08x}, shim_hspi_isr=0x{addr_hspi_isr:08x}, "
           f"shim_sip_tx=0x{addr_sip_tx:08x}, shim_sip_send=0x{addr_sip_send:08x}, "
@@ -346,6 +348,7 @@ def main():
 
     # 5. sip_reclaim_tx_data_pkt (0x400052c0 -> shim_sip_reclaim) via literal @ 0x40100984
     patch_u32(iram_buf, STOCK_IRAM_START, 0x40100984, 0x400052C0, addr_sip_reclaim, "sip_reclaim_lit")
+    patch_u32(iram_buf, STOCK_IRAM_START, 0x40100BCC, 0x40005180, addr_sip_alloc_evt, "sip_alloc_evt_lit")
 
     # Collect output ELF sections
     out_sections = [

@@ -28,6 +28,8 @@ extern uint32_t __shim_bss_end[];
 #define rom_bzero(d, n)             ((void (*)(void *, uint32_t))LOAD_PTR(0x40002ae8u))((d), (n))
 #define rom_sip_reclaim_tx(d, s, l) ((void (*)(void *, void *, int))LOAD_PTR(0x400052c0u))((d), (s), (l))
 #define rom_sip_get_ptr()           ((uint32_t (*)(void))LOAD_PTR(0x400058a8u))()
+#define rom_timer_setfn(t, fn, a)   ((void (*)(void *, void (*)(void *), void *))LOAD_PTR(0x40002c48u))((t), (fn), (a))
+#define rom_timer_arm(t, ms, rep)   ((void (*)(void *, uint32_t, int))LOAD_PTR(0x40002cc4u))((t), (ms), (rep))
 
 static inline uint32_t irq_save(void)
 {
@@ -64,6 +66,7 @@ typedef struct lldesc_s {
 
 typedef struct {
     shim_lldesc_t rx_desc;
+    shim_lldesc_t evt_desc;
     uint32_t      tx_len[2];
     uint32_t      rx_off;
     uint32_t      rx_target;
@@ -73,6 +76,9 @@ typedef struct {
     uint32_t      tx_cnt;
     uint32_t      rx_free;     /* 1 = ready for host write, 0 = busy */
     uint32_t      rx_seq;
+    uint32_t      rx_ack;      /* 4-bit rolling per-chunk WR_BUF ACK */
+    uint32_t      evt_seq;
+    uint32_t      evt_buf[32]; /* 128 B event staging buffer */
     uint32_t      rx_buf[SHIM_MAX_WORDS];      /* +0x0030: reachable in 1 imm instr */
     uint32_t      tx_buf[2 * SHIM_MAX_WORDS];
 } shim_state_t;
@@ -91,7 +97,7 @@ static IRAM_SHIM NOINLINE void shim_sync_hw(shim_state_t *s)
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
     uint32_t tx_len = s->tx_cnt ? s->tx_len[s->tx_head_w >> 8] : 0u;
 
-    m[4] = (HSPI_MAGIC_READY << 24) | (s->rx_free << 16) | tx_len;
+    m[4] = (HSPI_MAGIC_READY << 24) | ((s->rx_ack & 0xfu) << 20) | (s->rx_free << 16) | tx_len;
     if (tx_len) {
         copy16_words(m + 16, &s->tx_buf[s->tx_head_w + (s->tx_chunk_off >> 2)]);
     }
@@ -104,20 +110,19 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     (void)arg;
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
     uint32_t st = m[12] & HSPI_SLV_RAW_MASK;
-    m[4] = 0xa5090000u | ((st & 0x1fu) << 17);
     if (!st) {
+        m[0x4c] &= ~0x3ffu; /* Clear any spurious SPI0 (0x60000230) IRQ */
         return;
     }
 
     /* Clear hardware interrupt status bits once before servicing */
     m[12] = HSPI_SLV_CFG_VAL;
     __asm__ volatile("memw");
-    *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'H';
 
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
 
     if ((st & HSPI_SLV_WR_BUF_DONE) && s->rx_free) {
-        *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'W';
+        s->rx_ack++;
         uint32_t off = s->rx_off;
         copy16_words(&s->rx_buf[off >> 2], m + 16);
         if (off == 0u) {
@@ -132,7 +137,6 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
             s->rx_desc.word0 = SHIM_MAX_PKT | (tgt << 12) | (1u << 30);
             s->rx_desc.buf = (uint8_t *)s->rx_buf;
             if ((s->rx_buf[0] & 0x0fu) == 0u) {
-                *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'C';
                 fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
             } else {
                 s->rx_free = 0u;
@@ -143,7 +147,6 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     }
 
     if ((st & HSPI_SLV_RD_BUF_DONE) && s->tx_cnt) {
-        *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'R';
         uint32_t off = s->tx_chunk_off + 64u;
         if (off >= s->tx_len[s->tx_head_w >> 8]) {
             s->tx_head_w ^= SHIM_MAX_WORDS;
@@ -194,12 +197,28 @@ void DEAD_ISR_SHIM shim_slc_init(void)
     m[12] = cfg;
 
     shim_sync_hw(s);
-    m[16] = 0x11223344u;
     m[0x80 + 4] = OOB_GPIO_BIT;
-    *(volatile uint32_t *)LOAD_PTR(0x60000000u) = '!';
 
+    m[0x4c] &= ~0x3ffu; /* Disable/clear SPI0 (0x60000230) IRQ before unmasking shared ETS_SPI_INUM=2 */
     rom_isr_attach(ETS_SPI_INUM, shim_hspi_isr, (void *)0);
-    rom_isr_unmask(1u << ETS_SPI_INUM);
+    uint32_t ie;
+    __asm__ volatile("rsr %0, intenable" : "=a"(ie));
+    ie |= (1u << ETS_SPI_INUM);
+    __asm__ volatile("wsr %0, intenable; rsync" :: "a"(ie));
+}
+
+/* Hook 5: Replaces ROM sip_alloc_to_host_evt (0x40005180 via 0x40100bcc) */
+void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id)
+{
+    shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
+    uint32_t total = 12u + body_len;
+    s->evt_desc.word0 = total | (total << 12) | (1u << 30);
+    s->evt_desc.buf = (uint8_t *)s->evt_buf;
+    s->evt_desc.next = (shim_lldesc_t *)0;
+    s->evt_buf[0] = ((evt_id & 0xffu) << 8) | (total << 16);
+    s->evt_buf[1] = 0u;
+    s->evt_buf[2] = s->evt_seq++;
+    return &s->evt_desc;
 }
 
 /* Hook 2: Replaces stock slc_isr (0x401005e4) */
@@ -237,15 +256,11 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
         last = d;
     }
     if (total) {
-        *(volatile uint32_t *)LOAD_PTR(0x60000000u) = 'S';
         s->tx_len[woff >> 8] = total;
         s->tx_tail_w = woff ^ SHIM_MAX_WORDS;
         if (++s->tx_cnt == 1u) {
             shim_sync_hw(s);
         }
-    } else {
-        volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
-        m[4] = 0xa5050000u;
     }
 
     if ((uint32_t)head - WDEV_RX_DESC_START < WDEV_RX_DESC_SPAN) {
