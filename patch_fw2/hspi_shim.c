@@ -78,6 +78,8 @@ typedef struct {
     uint32_t      rx_seq;
     uint32_t      rx_ack;      /* 4-bit rolling per-chunk WR_BUF ACK */
     uint32_t      evt_seq;
+    uint32_t      hb_cnt;
+    uint32_t      hb_timer[6];
     uint32_t      evt_buf[32]; /* 128 B event staging buffer */
     uint32_t      rx_buf[SHIM_MAX_WORDS];      /* +0x0030: reachable in 1 imm instr */
     uint32_t      tx_buf[2 * SHIM_MAX_WORDS];
@@ -166,6 +168,23 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     m[0]  |= (1u << 18);                 /* Re-arm SPI_CMD.usr (BIT18) */
 }
 
+static void DEAD_ISR_SHIM shim_hb_cb(void *arg)
+{
+    (void)arg;
+    volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
+    shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
+    uint32_t ie, ps, vb;
+    __asm__ volatile("rsr %0, intenable" : "=a"(ie));
+    __asm__ volatile("rsr %0, ps" : "=a"(ps));
+    __asm__ volatile("rsr %0, vecbase" : "=a"(vb));
+    m[24] = ++s->hb_cnt;
+    m[25] = m[12];
+    m[26] = *(volatile uint32_t *)LOAD_PTR(0x3ff00020u);
+    m[27] = ie;
+    m[28] = ps;
+    m[29] = vb;
+}
+
 /* Hook 1: Replaces stock slc_init (0x4010051c) */
 void DEAD_ISR_SHIM shim_slc_init(void)
 {
@@ -212,6 +231,8 @@ void DEAD_ISR_SHIM shim_slc_init(void)
     __asm__ volatile("rsr %0, intenable" : "=a"(ie));
     ie |= (1u << ETS_SPI_INUM);
     __asm__ volatile("wsr %0, intenable; rsync" :: "a"(ie));
+    rom_timer_setfn(s->hb_timer, shim_hb_cb, (void *)0);
+    rom_timer_arm(s->hb_timer, 50u, 1);
 }
 
 /* Hook 5: Replaces ROM sip_alloc_to_host_evt (0x40005180 via 0x40100bcc) */
