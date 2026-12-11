@@ -50,8 +50,9 @@ static inline void irq_restore(uint32_t ps)
 
 #define HSPI_SLV_RD_BUF_DONE    (1u << 0)
 #define HSPI_SLV_WR_BUF_DONE    (1u << 1)
-#define HSPI_SLV_RAW_MASK       0x03u
-#define HSPI_SLV_CFG_VAL        ((1u << 30) | (1u << 29) | (1u << 28) | (0x03u << 5))
+#define HSPI_SLV_WR_STA_DONE    (1u << 3)
+#define HSPI_SLV_RAW_MASK       0x0bu
+#define HSPI_SLV_CFG_VAL        ((1u << 30) | (1u << 29) | (1u << 28) | (0x0bu << 5))
 #define OOB_GPIO_BIT            (1u << 4)
 #define HSPI_MAGIC_READY        0xA5u
 
@@ -87,7 +88,7 @@ typedef struct {
     uint32_t      tx_chunk_off;
     uint32_t      tx_cnt;
     uint32_t      rx_free;     /* 1 = ready for host write, 0 = busy */
-    uint32_t      rx_seq;
+    uint32_t      rd_staged;   /* 1 = chunk 0 staged in SPI_W0..W15 on WR_STATUS demand */
     uint32_t      rx_ack;      /* 4-bit rolling per-chunk WR_BUF ACK */
     uint32_t      evt_seq;
     uint32_t      pending_credits;
@@ -111,12 +112,11 @@ static IRAM_SHIM NOINLINE void shim_sync_hw(shim_state_t *s)
     volatile uint32_t *m = (volatile uint32_t *)LOAD_PTR(0x60000100u);
     uint32_t tx_rem = 0u;
 
-    if (s->tx_cnt && s->rx_off == 0u) {
-        uint32_t *slot = t2h_slot_ptr(s->tx_head);
-        tx_rem = (slot[0] >> 16) - s->tx_chunk_off;
-        copy16_words(m + 16, &slot[s->tx_chunk_off >> 2]);
+    if (s->tx_cnt) {
+        tx_rem = (t2h_slot_ptr(s->tx_head)[0] >> 16) - s->tx_chunk_off;
     }
-    m[4] = (HSPI_MAGIC_READY << 24) | ((s->rx_ack & 0xfu) << 20) | (s->rx_free << 16) | tx_rem;
+    m[4] = (HSPI_MAGIC_READY << 24) | ((s->rx_ack & 0xfu) << 20) |
+           (s->rd_staged << 17) | (s->rx_free << 16) | tx_rem;
     (m + 0x80)[tx_rem ? 2 : 1] = OOB_GPIO_BIT;
 }
 
@@ -130,9 +130,8 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     if (!(st & HSPI_SLV_RAW_MASK)) {
         return;
     }
-    m[12] = st & ~(0x1fu << 5);          /* Disable SPI1 slave IRQ enables [9:5] */
-    m[12] |= (1u << 31);                 /* Pulse SPI_SYNC_RESET (BIT31) */
-    m[12] &= ~0x1fu;                     /* Clear raw status bits [4:0] */
+    m[12] = (0x0fu << 28);               /* Disable IRQ enables [9:5] + pulse SPI_SYNC_RESET, keep SLV_MODE|WR_RD_BUF|WR_RD_STA */
+    m[12] = (0x07u << 28);               /* Clear raw status bits [4:0], keep SLV_MODE|WR_RD_BUF|WR_RD_STA */
     __asm__ volatile("memw");
 
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
@@ -146,9 +145,7 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
         }
         off += 64u;
         uint32_t tgt = s->rx_target;
-        if (tgt > SHIM_MAX_PKT) {
-            off = 0u;
-        } else if (off >= tgt) {
+        if (off >= tgt) {
             off = 0u;
             s->rx_desc.word0 = 2048u | (tgt << 12) | (3u << 30);
             s->rx_desc.buf = (uint8_t *)s->rx_buf;
@@ -158,19 +155,29 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
         s->rx_off = off;
     }
 
+    if ((st & HSPI_SLV_WR_STA_DONE) && s->tx_cnt) {
+        s->tx_chunk_off = 0u;
+        copy16_words(m + 16, t2h_slot_ptr(s->tx_head));
+        s->rd_staged = 1u;
+    }
+
     if ((st & HSPI_SLV_RD_BUF_DONE) && s->tx_cnt) {
+        uint32_t *slot = t2h_slot_ptr(s->tx_head);
         uint32_t off = s->tx_chunk_off + 64u;
-        if (off >= (t2h_slot_ptr(s->tx_head)[0] >> 16)) {
+        if (off >= (slot[0] >> 16)) {
             s->tx_head++;
             s->tx_cnt--;
             off = 0u;
+            s->rd_staged = 0u;
+        } else {
+            copy16_words(m + 16, &slot[off >> 2]);
         }
         s->tx_chunk_off = off;
     }
 
     shim_sync_hw(s);
-    m[12] |= (0x03u << 5);               /* Re-enable RD_BUF/WR_BUF IRQ enables [6:5] */
-    m[0]  |= (1u << 18);                 /* Re-arm SPI_CMD.usr (BIT18) */
+    m[12] = HSPI_SLV_CFG_VAL;            /* Re-enable RD_BUF/WR_BUF/WR_STA IRQ enables */
+    m[0]  = (1u << 18);                  /* Re-arm SPI_CMD.usr (BIT18) */
 }
 
 void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id);
@@ -291,7 +298,7 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
     if (cnt < SHIM_T2H_SLOTS) {
         uint32_t *slot_buf = t2h_slot_ptr(s->tx_tail);
         uint8_t *dst = (uint8_t *)slot_buf;
-        uint32_t rem = (cnt < 6u) ? SHIM_MAX_PKT : 512u;
+        uint32_t rem = SHIM_MAX_PKT;
         uint32_t total = 0u;
 
         for (; d; d = d->next) {
