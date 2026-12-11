@@ -58,10 +58,10 @@ static inline void irq_restore(uint32_t ps)
 #define SHIM_MAX_PKT            1664u
 #define SHIM_MAX_WORDS          (SHIM_MAX_PKT / 4u)
 #define SHIM_TX_POOL_ADDR       0x3ffe9000u
-#define SHIM_TX_POOL_SLOTS      8u
-#define SHIM_TX_SLOT_STRIDE     2048u /* 0x3ffe9000..0x3ffed000 (8 x 2048 B) */
-#define SHIM_T2H_RING_ADDR      0x3ffed000u
-#define SHIM_T2H_SLOTS          4u    /* 0x3ffed000..0x3ffeea00 (4 x 1664 B < 0x3ffeeeb0) */
+#define SHIM_TX_POOL_SLOTS      4u
+#define SHIM_TX_SLOT_STRIDE     2048u /* 0x3ffe9000..0x3ffeb000 (4 x 2048 B) */
+#define SHIM_T2H_RING_ADDR      0x3ffeb000u
+#define SHIM_T2H_SLOTS          8u    /* 0x3ffeb000..0x3ffee400 (8 x 1664 B < 0x3ffeeeb0) */
 #define WDEV_RX_DESC_START      0x3fff25bcu
 #define WDEV_RX_DESC_SPAN       (0x3fff3110u - WDEV_RX_DESC_START)
 
@@ -188,11 +188,9 @@ static void IRAM_SHIM shim_rx_task(void *evt)
             fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
         }
     } else {
-        for (uint32_t slot = 0u; slot < SHIM_TX_POOL_SLOTS; slot++) {
-            uint32_t bit = 1u << slot;
+        for (uint32_t bit = 1u, base = SHIM_TX_POOL_ADDR; bit < 16u; bit <<= 1, base += SHIM_TX_SLOT_STRIDE) {
             if (!(s->tx_pool_busy & bit)) {
                 s->tx_pool_busy |= bit;
-                uint32_t base = SHIM_TX_POOL_ADDR + (slot << 11);
                 shim_lldesc_t *td = (shim_lldesc_t *)base;
                 uint8_t *tbuf = (uint8_t *)(base + 16u);
                 rom_memcpy(tbuf, s->rx_buf, s->rx_target);
@@ -289,35 +287,41 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
     shim_lldesc_t *d = head;
     shim_lldesc_t *last = head;
-    uint32_t *slot_buf = t2h_slot_ptr(s->tx_tail);
-    uint8_t *dst = (uint8_t *)slot_buf;
-    uint32_t rem = (s->tx_cnt < SHIM_T2H_SLOTS) ? SHIM_MAX_PKT : 0u;
-    uint32_t total = 0u;
+    uint32_t cnt = s->tx_cnt;
+    if (cnt < SHIM_T2H_SLOTS) {
+        uint32_t *slot_buf = t2h_slot_ptr(s->tx_tail);
+        uint8_t *dst = (uint8_t *)slot_buf;
+        uint32_t rem = (cnt < 6u) ? SHIM_MAX_PKT : 512u;
+        uint32_t total = 0u;
 
-    for (; d; d = d->next) {
-        uint32_t dlen = (d->word0 >> 12) & 0xfffu;
-        const uint8_t *src = d->buf;
-        if (dlen <= rem) {
+        for (; d; d = d->next) {
+            uint32_t dlen = (d->word0 >> 12) & 0xfffu;
+            if (dlen > rem) {
+                total = 0u;
+                break;
+            }
             total += dlen;
             rem -= dlen;
-            rom_memcpy(dst, src, dlen);
+            rom_memcpy(dst, d->buf, dlen);
             dst += dlen;
-        } else {
-            total = 0u;
         }
-        last = d;
-    }
-    if (total) {
-        slot_buf[1] = (total << 12) | s->pending_credits;
-        s->pending_credits = 0u;
-        slot_buf[2] = s->evt_seq++;
-        s->tx_tail++;
-        if (s->tx_cnt++ == 0u) {
-            shim_sync_hw(s);
+        if (total) {
+            ((uint16_t *)slot_buf)[1] = (uint16_t)total;
+            slot_buf[1] = (total << 12) | s->pending_credits;
+            s->pending_credits = 0u;
+            slot_buf[2] = s->evt_seq++;
+            s->tx_tail++;
+            s->tx_cnt = cnt + 1u;
+            if (cnt == 0u) {
+                shim_sync_hw(s);
+            }
         }
     }
 
     if ((uint32_t)head - WDEV_RX_DESC_START < WDEV_RX_DESC_SPAN) {
+        while (last->next) {
+            last = last->next;
+        }
         uint32_t slc_info = *(volatile uint32_t *)0x3ffe88a0u;
         (*(void (**)(void *, void *))(slc_info + 0x48u))(head, last);
     }

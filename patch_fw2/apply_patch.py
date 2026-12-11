@@ -348,6 +348,14 @@ def main():
 
     # 5. sip_reclaim_tx_data_pkt (0x400052c0 -> shim_sip_reclaim) via literal @ 0x40100984
     patch_u32(iram_buf, STOCK_IRAM_START, 0x40100984, 0x400052C0, addr_sip_reclaim, "sip_reclaim_lit")
+
+    # TEMP DIAG: print iVar8+16 (a5+16) instead of 491 at pp.c 491 (0x40109d7e)
+    patch_bytes(
+        iram_buf, STOCK_IRAM_START, 0x40109D7E,
+        bytes.fromhex("42a1eb"),
+        bytes.fromhex("c24510"),
+        "pp491_diag_ivar8",
+    )
     patch_u32(iram_buf, STOCK_IRAM_START, 0x40100BCC, 0x40005180, addr_sip_alloc_evt, "sip_alloc_evt_lit")
 
     # Collect output ELF sections
