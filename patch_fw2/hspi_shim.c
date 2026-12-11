@@ -55,20 +55,20 @@ static inline void irq_restore(uint32_t ps)
 #define OOB_GPIO_BIT            (1u << 4)
 #define HSPI_MAGIC_READY        0xA5u
 
-#define SHIM_MAX_PKT            1520u
+#define SHIM_MAX_PKT            1664u
 #define SHIM_MAX_WORDS          (SHIM_MAX_PKT / 4u)
 #define SHIM_TX_POOL_ADDR       0x3ffe9000u
-#define SHIM_TX_POOL_SLOTS      4u
-#define SHIM_TX_SLOT_STRIDE     2048u /* 0x3ffe9000..0x3ffeb000 (4 x 2048 B) */
-#define SHIM_T2H_RING_ADDR      0x3ffeb000u
-#define SHIM_T2H_SLOTS          4u    /* 0x3ffeb000..0x3ffed000 (4 x 2048 B, proven-safe region) */
+#define SHIM_TX_POOL_SLOTS      8u
+#define SHIM_TX_SLOT_STRIDE     2048u /* 0x3ffe9000..0x3ffed000 (8 x 2048 B) */
+#define SHIM_T2H_RING_ADDR      0x3ffed000u
+#define SHIM_T2H_SLOTS          4u    /* 0x3ffed000..0x3ffeea00 (4 x 1664 B < 0x3ffeeeb0) */
 #define WDEV_RX_DESC_START      0x3fff25bcu
 #define WDEV_RX_DESC_SPAN       (0x3fff3110u - WDEV_RX_DESC_START)
 
 static DEAD_ISR_SHIM NOINLINE uint32_t *t2h_slot_ptr(uint32_t idx)
 {
     uint32_t s = idx & (SHIM_T2H_SLOTS - 1u);
-    return (uint32_t *)(SHIM_T2H_RING_ADDR + (s << 11));
+    return (uint32_t *)(SHIM_T2H_RING_ADDR + (((s << 3) + (s << 2) + s) << 7));
 }
 
 typedef struct lldesc_s {
@@ -91,6 +91,7 @@ typedef struct {
     uint32_t      rx_ack;      /* 4-bit rolling per-chunk WR_BUF ACK */
     uint32_t      evt_seq;
     uint32_t      pending_credits;
+    uint32_t      tx_pool_busy;
     uint32_t      hb_timer[6];
     uint32_t      evt_buf[16]; /* 64 B event staging buffer */
     uint32_t      rx_buf[SHIM_MAX_WORDS];
@@ -145,13 +146,12 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
         }
         off += 64u;
         uint32_t tgt = s->rx_target;
-        if (tgt - 1u >= SHIM_MAX_PKT) {
+        if (tgt > SHIM_MAX_PKT) {
             off = 0u;
         } else if (off >= tgt) {
             off = 0u;
-            s->rx_desc.word0 = SHIM_MAX_PKT | (tgt << 12) | (3u << 30);
+            s->rx_desc.word0 = 2048u | (tgt << 12) | (3u << 30);
             s->rx_desc.buf = (uint8_t *)s->rx_buf;
-            s->rx_desc.next = (shim_lldesc_t *)0;
             s->rx_free = 0u;
             rom_ets_post(28u, 0u, 0u);
         }
@@ -173,6 +173,9 @@ void IRAM_SHIM shim_hspi_isr(void *arg)
     m[0]  |= (1u << 18);                 /* Re-arm SPI_CMD.usr (BIT18) */
 }
 
+void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id);
+void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr);
+
 static void IRAM_SHIM shim_rx_task(void *evt)
 {
     (void)evt;
@@ -180,20 +183,26 @@ static void IRAM_SHIM shim_rx_task(void *evt)
     if ((s->rx_buf[0] & 0x0fu) == 0u) {
         if (*(const uint8_t *)&s->rx_buf[1] == 0x1bu) {
             s->pending_credits = 0x810u;
+            shim_sip_send(shim_sip_alloc_evt(0u, 5u), (void *)0);
         } else {
             fw2_sip_rx_ctrl_dispatch(&s->rx_desc);
         }
     } else {
-        uint32_t slot = s->rx_seq++ & (SHIM_TX_POOL_SLOTS - 1u);
-        uint32_t base = SHIM_TX_POOL_ADDR + (slot << 11);
-        shim_lldesc_t *td = (shim_lldesc_t *)base;
-        uint8_t *tbuf = (uint8_t *)(base + 16u);
-        uint32_t tgt = s->rx_target;
-        rom_memcpy(tbuf, s->rx_buf, tgt);
-        td->word0 = s->rx_desc.word0;
-        td->buf = tbuf;
-        td->next = (shim_lldesc_t *)0;
-        fw2_sip_tx_cb(td, td);
+        for (uint32_t slot = 0u; slot < SHIM_TX_POOL_SLOTS; slot++) {
+            uint32_t bit = 1u << slot;
+            if (!(s->tx_pool_busy & bit)) {
+                s->tx_pool_busy |= bit;
+                uint32_t base = SHIM_TX_POOL_ADDR + (slot << 11);
+                shim_lldesc_t *td = (shim_lldesc_t *)base;
+                uint8_t *tbuf = (uint8_t *)(base + 16u);
+                rom_memcpy(tbuf, s->rx_buf, s->rx_target);
+                td->word0 = s->rx_desc.word0;
+                td->buf = tbuf;
+                td->next = (shim_lldesc_t *)0;
+                fw2_sip_tx_cb(td, td);
+                break;
+            }
+        }
     }
     uint32_t ps = irq_save();
     s->pending_credits += (s->rx_target >> 8) + 1u;
@@ -247,15 +256,9 @@ void DEAD_ISR_SHIM shim_slc_init(void)
     *(volatile uint32_t *)LOAD_PTR(0x3fffc010u) = 0x4000048cu; /* _xtos_exc_handler_table[4] = _xtos_l1int_handler */
     rom_ets_task(shim_rx_task, 28u, s->hb_timer, 3u);
     rom_isr_attach(ETS_SPI_INUM, shim_hspi_isr, (void *)0);
-    uint32_t ie;
-    uint32_t mask = (1u << ETS_SPI_INUM);
-    rom_isr_unmask(mask);
-    __asm__ volatile("rsr %0, intenable" : "=a"(ie));
-    if ((ie & mask) != mask) {
-        rom_xtos_set_vpri(0xffffffffu);
-        rom_intr_unlock();
-        rom_isr_unmask(mask);
-    }
+    rom_xtos_set_vpri(0xffffffffu);
+    rom_intr_unlock();
+    rom_isr_unmask(1u << ETS_SPI_INUM);
 }
 
 /* Hook 5: Replaces ROM sip_alloc_to_host_evt (0x40005180 via 0x40100bcc) */
@@ -267,7 +270,6 @@ void *DEAD_ISR_SHIM shim_sip_alloc_evt(uint32_t body_len, uint32_t evt_id)
     s->evt_desc.buf = (uint8_t *)s->evt_buf;
     s->evt_desc.next = (shim_lldesc_t *)0;
     s->evt_buf[0] = ((evt_id & 0xffu) << 8) | (total << 16);
-    s->evt_buf[1] = (total << 12) | 0x010u;
     s->evt_buf[2] = 0u;
     return &s->evt_desc;
 }
@@ -295,14 +297,13 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
     for (; d; d = d->next) {
         uint32_t dlen = (d->word0 >> 12) & 0xfffu;
         const uint8_t *src = d->buf;
-        if (!dlen && src) {
-            dlen = ((const uint16_t *)src)[1];
-        }
-        if (dlen <= rem && src) {
+        if (dlen <= rem) {
             total += dlen;
             rem -= dlen;
             rom_memcpy(dst, src, dlen);
             dst += dlen;
+        } else {
+            total = 0u;
         }
         last = d;
     }
@@ -311,8 +312,7 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
         s->pending_credits = 0u;
         slot_buf[2] = s->evt_seq++;
         s->tx_tail++;
-        s->tx_cnt++;
-        if (s->tx_cnt == 1u) {
+        if (s->tx_cnt++ == 0u) {
             shim_sync_hw(s);
         }
     }
@@ -328,10 +328,10 @@ void IRAM_SHIM shim_sip_send(void *head_ptr, void *tail_ptr)
 void DEAD_ISR_SHIM shim_sip_reclaim(void *head_ptr, void *tail_ptr, int count)
 {
     shim_state_t *s = (shim_state_t *)LOAD_PTR(&g_shim);
-    if ((uint32_t)head_ptr - SHIM_TX_POOL_ADDR < SHIM_TX_POOL_SLOTS * SHIM_TX_SLOT_STRIDE ||
-        head_ptr == (void *)&s->rx_desc) {
+    uint32_t off = (uint32_t)head_ptr - SHIM_TX_POOL_ADDR;
+    if (off < SHIM_TX_POOL_SLOTS * SHIM_TX_SLOT_STRIDE) {
+        s->tx_pool_busy &= ~(1u << (off >> 11));
         return;
-    } else {
-        rom_sip_reclaim_tx(head_ptr, tail_ptr, count);
     }
+    rom_sip_reclaim_tx(head_ptr, tail_ptr, count);
 }
